@@ -1021,9 +1021,20 @@ struct Health {
     shared_wake_intervals: u64,
     shared_max_wake_us: u64,
     shared_wake_ge_1_5_nominal_periods: u64,
+    shared_raised: u32,
 }
 
 impl Health {
+    fn shared_write(&mut self, cushion: &mut Cushion, now: Instant, size: usize, capacity: usize, queued: usize, line: &Line) -> usize {
+        let before = cushion.gaps;
+        let frames = cushion.write(now, size, capacity, queued, line);
+        // Count the change of target even if Line cannot spare the extra sound yet.
+        if before < TOO_LATE && cushion.gaps == TOO_LATE {
+            self.shared_raised += 1;
+        }
+        frames
+    }
+
     fn packet(&mut self, flags: u32, mono: &[[f32; 1]], truncated: usize) {
         use windows::Win32::Media::Audio::AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY;
         if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 {
@@ -1162,7 +1173,7 @@ fn run_session(shared: &Shared, setup: &Setup, health: &mut Health) -> Result<()
             size
         } else {
             let queued = wire.queued()?;
-            cushion.write(Instant::now(), size, wire.size, queued, &out.line)
+            health.shared_write(&mut cushion, Instant::now(), size, wire.size, queued, &out.line)
         };
         out.line.take(&mut piece[..free], out.new);
         if wire.alone {
@@ -1457,6 +1468,21 @@ mod tests {
         for pattern in [&[10_000][..], &[10_002], &[15_000, 5_000], &isolated] {
             let old = mixer(pattern, 144, 200, 960, false);
             assert_eq!(mixer(pattern, 144, 200, 960, true), old);
+        }
+    }
+
+    #[test]
+    fn shared_cushion_counts_one_raise_per_open() {
+        let mut health = Health::default();
+        let line = Line::default();
+        let mut now = Instant::now();
+        for previous in 0..2 {
+            let mut cushion = Cushion::default();
+            for wake in 0..6 {
+                health.shared_write(&mut cushion, now, 480, 960, 0, &line);
+                assert_eq!(health.shared_raised, previous + u32::from(wake >= 3));
+                now += Duration::from_millis(20);
+            }
         }
     }
 

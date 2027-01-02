@@ -5,7 +5,7 @@ Versions follow [Semantic Versioning](https://semver.org). Before 1.0 a new mino
 ## [Unreleased]
 
 ### Fixed
-- The shared microphone can queue up to one extra period of sound after repeated delays to reduce gaps in other apps.
+- After repeated delays, the shared microphone can queue up to one extra period to reduce gaps in other apps. The session log shows how often it raised the target.
 
 ## [0.13.22] - 2027-01-02
 
