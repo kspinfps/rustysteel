@@ -76,6 +76,48 @@ impl Misses {
         (self.count >= TOO_LATE && pace < PIECES.len()).then_some(pace + 1)
     }
 }
+
+/// Shared padding is often zero even on time. Compare elapsed time with the
+/// frames the mixer took. Short intervals pay back delayed events.
+#[derive(Default)]
+struct Cushion {
+    expected: Option<Instant>,
+    since: Option<Instant>,
+    gaps: u32,
+}
+
+impl Cushion {
+    fn write(&mut self, now: Instant, size: usize, capacity: usize, queued: usize, line: &Line) -> usize {
+        let normal = size.saturating_sub(queued);
+        if capacity <= size {
+            return normal;
+        }
+        if self.gaps < TOO_LATE {
+            if now.duration_since(*self.since.get_or_insert(now)) > CALM {
+                self.since = Some(now);
+                self.expected = None;
+                self.gaps = 0;
+            }
+            let expected = self
+                .expected
+                .map_or(now, |last| last + Duration::from_secs_f64(normal as f64 / RATE as f64));
+            // Count at most one missing period per observation, even after a long stall.
+            if queued == 0 && now.duration_since(expected) >= Duration::from_secs_f64(size as f64 / RATE as f64) {
+                self.gaps += 1;
+                self.expected = Some(now);
+            } else {
+                self.expected = Some(expected.min(now));
+            }
+        }
+        if self.gaps < TOO_LATE {
+            return normal;
+        }
+        // Stay raised until reopen. Refill one period as usual, then use only
+        // surplus input, including after a later stall drains both periods.
+        (2 * size).min(capacity).saturating_sub(queued).min(size.max(line.transferable()))
+    }
+}
+
 /// Longest test recording in seconds
 const TAPE: usize = 10;
 /// Frames queued for hearing yourself
@@ -1077,7 +1119,8 @@ fn run_session(shared: &Shared, setup: &Setup, health: &mut Health) -> Result<()
         monitor,
         new: 0,
     };
-    let mut piece = vec![0.0; size.max(LEAD)];
+    let mut cushion = Cushion::default();
+    let mut piece = vec![0.0; (2 * size).min(wire.size).max(LEAD)];
     // SAFETY: the client is initialised.
     unsafe { capture.client.Start()? };
     if let Some((p, _)) = &out.monitor {
@@ -1108,14 +1151,19 @@ fn run_session(shared: &Shared, setup: &Setup, health: &mut Health) -> Result<()
         }
         out.new = 0;
         capture.cut_off = shared.recording.load(Relaxed).then_some(0);
-        // The shared wire queues only one period. Its event may already be late:
+        // The shared wire starts with one period. Its event may already be late:
         // waiting from the wake time can miss the next drain even when Line is full.
         // Drain all available input now and count this batch as just in time.
         capture.read(&mut chain, health, &mut out)?;
         if let Some(n) = capture.cut_off.filter(|n| *n > 0) {
             shared.cut_off.fetch_add(n, Relaxed);
         }
-        let free = size.saturating_sub(wire.queued()?);
+        let free = if wire.alone {
+            size
+        } else {
+            let queued = wire.queued()?;
+            cushion.write(Instant::now(), size, wire.size, queued, &out.line)
+        };
         out.line.take(&mut piece[..free], out.new);
         if wire.alone {
             let to = f32::from_bits(shared.gain.load(Relaxed));
@@ -1147,7 +1195,8 @@ fn run_session(shared: &Shared, setup: &Setup, health: &mut Health) -> Result<()
             Wire { player: wire, period, size } = Wire::open(shared, setup, &event)?;
             health.opened(wire.alone, size);
             wire.start()?;
-            piece.resize(size.max(LEAD), 0.0);
+            cushion = Cushion::default();
+            piece.resize((2 * size).min(wire.size).max(LEAD), 0.0);
             // The shared mixer does not keep it up to date.
             gain = f32::from_bits(shared.gain.load(Relaxed));
             before = Instant::now();
@@ -1321,6 +1370,94 @@ mod tests {
         assert_eq!((h.packets, h.discontinuities, h.near_full_scale, h.truncated_frames), (3, 1, 2, 4));
         assert_eq!((h.dry, h.missed, h.late), (0, 0, 0));
         assert_eq!((h.opens, h.last_exclusive, h.last_frames), (2, false, 480));
+    }
+
+    // Return missing frames at the mixer and the largest queue after a write.
+    fn mixer(pattern: &[usize], packet: usize, ppm: usize, capacity: usize, adaptive: bool) -> (usize, usize) {
+        let start = Instant::now();
+        let mut cushion = Cushion::default();
+        let mut line = Line::default();
+        let (mut time, mut captured, mut holes, mut peak) = (0, 0, 0, 0);
+        let mut queued = 480usize;
+        let mut piece = [0.0; 960];
+        for step in 0..184 {
+            let previous = time;
+            time += if step < 64 { 10_000 } else { pattern[(step - 64) % pattern.len()] };
+            for _ in previous / 10_000..time / 10_000 {
+                holes += 480usize.saturating_sub(queued);
+                queued = queued.saturating_sub(480);
+            }
+            let available = (time as u64 * 48 * (1_000_000 + ppm as u64) / 1_000_000_000) as usize;
+            let before = captured;
+            while captured + packet <= available {
+                line.put(&[0.5; 480][..packet]);
+                captured += packet;
+            }
+            let n = if adaptive {
+                cushion.write(start + Duration::from_micros(time as u64), 480, capacity, queued, &line)
+            } else {
+                480 - queued
+            };
+            line.take(&mut piece[..n], captured - before);
+            if step >= 64 {
+                assert!(piece[..n].iter().all(|x| (*x - 0.5).abs() < 0.001), "step {step}");
+            }
+            assert_eq!(line.dry, 0);
+            queued += n;
+            assert!(queued <= capacity);
+            peak = peak.max(queued);
+        }
+        (holes, peak)
+    }
+
+    #[test]
+    fn shared_cushion_covers_repeated_mixer_gaps() {
+        for pattern in [&[12_000][..], &[15_000], &[20_000], &[10_000, 20_000, 20_000, 11_000, 9_000, 10_000]] {
+            for (packet, ppm) in [(480, 0), (144, 0), (144, 200)] {
+                let old = mixer(pattern, packet, ppm, 960, false);
+                let new = mixer(pattern, packet, ppm, 960, true);
+                assert_eq!(new, (3 * 480, 960));
+                assert!(new.0 < old.0);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_cushion_waits_for_surplus_input() {
+        let mut line = Line::default();
+        let mut piece = [0.0; 960];
+        let mut cushion = Cushion::default();
+        let start = Instant::now();
+        for i in 0..5 {
+            // At the third gap even a full extra period would run Line dry.
+            let packets = [5, 3, 4, 3, 8][i];
+            for _ in 0..packets {
+                line.put(&[0.5; 144]);
+            }
+            let n = cushion.write(start + Duration::from_millis(20 * i as u64), 480, 960, 0, &line);
+            assert_eq!(n, if i == 4 { 960 } else { 480 });
+            line.take(&mut piece[..n], packets * 144);
+            assert_eq!(line.dry, 0);
+            if i > 0 {
+                assert!(piece[..n].iter().all(|x| (*x - 0.5).abs() < 0.001));
+            }
+        }
+    }
+
+    #[test]
+    fn shared_cushion_respects_capacity() {
+        assert_eq!(mixer(&[20_000], 480, 0, 480, true), (120 * 480, 480));
+        assert_eq!(mixer(&[20_000], 480, 0, 720, true), (3 * 480 + 117 * 240, 720));
+    }
+
+    #[test]
+    fn shared_cushion_ignores_jitter_and_one_stall() {
+        let mut isolated = [10_000; 120];
+        isolated[20] = 50_000;
+        for pattern in [&[10_000][..], &[10_002], &[15_000, 5_000], &isolated] {
+            let old = mixer(pattern, 144, 200, 960, false);
+            assert_eq!(mixer(pattern, 144, 200, 960, true), old);
+        }
     }
 
     #[test]

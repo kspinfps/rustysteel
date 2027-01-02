@@ -70,6 +70,15 @@ impl Line {
         (self.queue.len() - self.at).saturating_sub(TAPS)
     }
 
+    /// How much can move to the mixer while keeping the start reserve here?
+    pub(crate) fn transferable(&self) -> usize {
+        if !self.live {
+            return 0;
+        }
+        // Allow for fractional position and the fastest read below.
+        self.ready().saturating_sub(self.packet + self.spare + 1) * 1000 / 1003
+    }
+
     pub fn put(&mut self, sound: &[f32]) {
         self.packet = self.packet.max(sound.len());
         for sound in sound.chunks(ROOM / 4) {
